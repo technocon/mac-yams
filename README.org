@@ -80,6 +80,8 @@ Required:
 
 The installation script can automatically install these on Debian/Ubuntu systems.
 
+*macOS:* supported via OrbStack, Colima or Docker Desktop. The installer can set one up with Homebrew. See [[file:MACOS.md][MACOS.md]].
+
 * Before Installation
 :PROPERTIES:
 :ID:       1c609bfc-4e6e-4fd8-8129-1b722fd7cda8

@@ -24,8 +24,17 @@ echo "===================================================="
 echo ""
 
 # Constants
-readonly DEFAULT_INSTALL_DIR="/opt/yams"
-readonly DEFAULT_MEDIA_DIR="/srv/media"
+# Platform detection (macOS ships bash 3.2 and BSD tools, so keep this script portable)
+if [ "$(uname -s)" = "Darwin" ]; then
+    readonly IS_MACOS=1
+    # /opt and /srv are root-owned (and /srv can't be created) on macOS, so default to the home folder
+    readonly DEFAULT_INSTALL_DIR="$HOME/yams-server"
+    readonly DEFAULT_MEDIA_DIR="$HOME/Media"
+else
+    readonly IS_MACOS=0
+    readonly DEFAULT_INSTALL_DIR="/opt/yams"
+    readonly DEFAULT_MEDIA_DIR="/srv/media"
+fi
 readonly SUPPORTED_MEDIA_SERVICES=("jellyfin" "emby" "plex")
 readonly DEFAULT_MEDIA_SERVICE="jellyfin"
 readonly DEFAULT_VPN_SERVICE="protonvpn"
@@ -55,6 +64,43 @@ log_warning() {
 
 log_info() {
     echo "$1"
+}
+
+# Lowercase a string (bash 3.2 on macOS has no $(lower "${var}"))
+lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# In-place sed that works with both GNU sed (Linux) and BSD sed (macOS)
+sed_inplace() {
+    if sed --version >/dev/null 2>&1; then
+        sed -i "$@"
+    else
+        sed -i '' "$@"
+    fi
+}
+
+# Best-effort LAN IP of this machine
+get_host_ip() {
+    local ip=""
+    if [ "$IS_MACOS" = "1" ]; then
+        local iface
+        iface=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')
+        [ -n "$iface" ] && ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
+        [ -z "$ip" ] && ip=$(ipconfig getifaddr en0 2>/dev/null || true)
+    else
+        ip=$(hostname -I 2>/dev/null | awk '{ print $1 }')
+    fi
+    echo "${ip:-localhost}"
+}
+
+# Host time zone as an IANA name, e.g. Europe/Tirane
+get_timezone() {
+    local tz=""
+    if [ -L /etc/localtime ]; then
+        tz=$(readlink /etc/localtime | sed -E 's|.*/zoneinfo/||')
+    fi
+    echo "${tz:-UTC}"
 }
 
 create_and_verify_directory() {
@@ -116,9 +162,12 @@ check_dependencies() {
         read -p "Would you like to install the missing packages? (y/N) [Default = n]: " install_deps
         install_deps=${install_deps:-"n"}
 
-        if [ "${install_deps,,}" = "y" ]; then
+        if [ "$(lower "${install_deps}")" = "y" ]; then
             echo "Installing missing packages..."
-            if ! sudo apt update && sudo apt install -y "${missing_packages[@]}"; then
+            if [ "$IS_MACOS" = "1" ]; then
+                command -v brew &>/dev/null || log_error "Homebrew is required to install packages on macOS. Get it at https://brew.sh"
+                brew install "${missing_packages[@]}" || log_error "Failed to install missing packages. Please install them manually: ${missing_packages[*]}"
+            elif ! sudo apt update && sudo apt install -y "${missing_packages[@]}"; then
                 log_error "Failed to install missing packages. Please install them manually: ${missing_packages[*]}"
             fi
             log_success "Successfully installed missing packages ✅"
@@ -141,14 +190,106 @@ check_dependencies() {
         return 0
     fi
 
+    if [ "$IS_MACOS" = "1" ]; then
+        check_docker_macos
+        return 0
+    fi
+
     log_warning "⚠️  Docker/Docker Compose not found! ⚠️"
     read -p "Install Docker and Docker Compose? Only works on Debian/Ubuntu (y/N) [Default = n]: " install_docker
     install_docker=${install_docker:-"n"}
 
-    if [ "${install_docker,,}" = "y" ]; then
+    if [ "$(lower "${install_docker}")" = "y" ]; then
         bash ./docker.sh
     else
         log_error "Please install Docker and Docker Compose first"
+    fi
+}
+
+# macOS: Docker runs inside a VM (Docker Desktop, OrbStack or Colima). Find one, help install it, make sure it runs.
+check_docker_macos() {
+    if ! command -v docker &>/dev/null; then
+        log_warning "⚠️  Docker not found! ⚠️"
+        log_info "On macOS, YAMS needs a Docker runtime. Pick one:"
+        log_info "  1) OrbStack (recommended: light and fast, free for personal use)"
+        log_info "  2) Colima (open source, command line only)"
+        log_info "  3) Docker Desktop"
+        log_info "  4) I'll install it myself"
+        read -p "Install which? [1]: " runtime_choice
+        runtime_choice=${runtime_choice:-1}
+        if [ "$runtime_choice" != "4" ]; then
+            command -v brew &>/dev/null || log_error "Homebrew is required for this. Install it from https://brew.sh and run this script again"
+        fi
+        case "$runtime_choice" in
+            1) brew install --cask orbstack || log_error "Failed to install OrbStack"
+               open -a OrbStack || true
+               log_info "Finish OrbStack's first-run setup window, then come back here." ;;
+            2) brew install colima docker docker-compose || log_error "Failed to install Colima"
+               colima start --vm-type vz --mount-type virtiofs || colima start || log_error "Failed to start Colima" ;;
+            3) brew install --cask docker || log_error "Failed to install Docker Desktop"
+               open -a Docker || true
+               log_info "Finish Docker Desktop's first-run setup window, then come back here." ;;
+            *) log_error "Install OrbStack (https://orbstack.dev), Colima or Docker Desktop, then run this script again" ;;
+        esac
+        hash -r
+    fi
+
+    # Homebrew's docker-compose is a standalone binary; register it as the `docker compose` plugin
+    if ! docker compose version &>/dev/null; then
+        local brew_compose=""
+        command -v brew &>/dev/null && brew_compose="$(brew --prefix)/opt/docker-compose/bin/docker-compose"
+        if [ -z "$brew_compose" ] || [ ! -x "$brew_compose" ]; then
+            command -v brew &>/dev/null || log_error "Docker Compose is missing. Install it, then run this script again"
+            brew install docker-compose || log_error "Failed to install docker-compose"
+            brew_compose="$(brew --prefix)/opt/docker-compose/bin/docker-compose"
+        fi
+        mkdir -p "$HOME/.docker/cli-plugins"
+        ln -sf "$brew_compose" "$HOME/.docker/cli-plugins/docker-compose"
+        docker compose version &>/dev/null || log_error "\"docker compose\" still doesn't work. See https://docs.docker.com/compose/install/"
+    fi
+    log_success "docker compose exists ✅"
+
+    # The daemon must be running
+    local waited=0
+    until docker info &>/dev/null; do
+        if [ $waited -eq 0 ]; then
+            log_warning "Docker is installed but not running."
+            if command -v colima &>/dev/null && [ ! -d "/Applications/OrbStack.app" ] && [ ! -d "/Applications/Docker.app" ]; then
+                log_info "Starting Colima..."
+                colima start || true
+            else
+                log_info "Start OrbStack or Docker Desktop. Waiting up to 3 minutes..."
+                [ -d "/Applications/OrbStack.app" ] && open -a OrbStack || { [ -d "/Applications/Docker.app" ] && open -a Docker; } || true
+            fi
+        fi
+        sleep 5
+        waited=$((waited + 5))
+        [ $waited -ge 180 ] && log_error "Docker didn't start. Start your Docker app (or run \"colima start\") and run this script again"
+    done
+    log_success "docker is running ✅"
+}
+
+# macOS: adjust the compose file for Docker running in a VM
+apply_macos_compose_tweaks() {
+    local filename="$1"
+    local env_file="$2"
+    local tz
+    tz=$(get_timezone)
+
+    log_info "Applying macOS tweaks (time zone $tz)..."
+    # Bind-mounting /etc/localtime from macOS doesn't work reliably in Docker's VM; pass TZ instead
+    sed_inplace -e '/\/etc\/localtime:\/etc\/localtime:ro/d' \
+                -e '/- TZ=America\/Montevideo/d' "$filename"
+    awk '{ print } /- PUID=\$\{PUID\}/ { match($0, /^ */); printf "%s- TZ=${TZ}\n", substr($0, 1, RLENGTH) }' \
+        "$filename" > "$filename.tmp" && mv "$filename.tmp" "$filename"
+    printf '\n# Time zone for the containers (macOS)\nTZ=%s\n' "$tz" >> "$env_file"
+
+    # Host networking doesn't expose Plex to your network on macOS; publish its port instead
+    if [ "$media_service" == "plex" ]; then
+        sed_inplace -e 's|^\( *\)network_mode: host # plex|\1#network_mode: host # plex|' \
+                    -e 's|^\( *\)#ports: # plex|\1ports: # plex|' \
+                    -e 's|#- 8096:8096 # plex|- 32400:32400 # plex|' \
+                    -e 's|- 8096:8096 # plex|- 32400:32400 # plex|' "$filename"
     fi
 }
 
@@ -198,7 +339,7 @@ configure_vpn() {
     is_protonvpn_free_tier="n"
     enable_port_forwarding="n"
 
-    if [ "${setup_vpn,,}" != "y" ]; then
+    if [ "$(lower "${setup_vpn}")" != "y" ]; then
         export setup_vpn="n"
         export enable_port_forwarding="n"
         export is_protonvpn_free_tier="n"
@@ -239,7 +380,7 @@ EOF
 
        read -p "Are you using a free ProtonVPN account? (y/N) [Default = n]: " reply
        is_protonvpn_free_tier="${reply:-n}"
-       is_protonvpn_free_tier="${is_protonvpn_free_tier,,}"
+       is_protonvpn_free_tier="$(lower "${is_protonvpn_free_tier}")"
 
        if [ "$is_protonvpn_free_tier" = "y" ]; then
            log_warning "⚠️ ProtonVPN Free Tier Users: If you plan to use a free ProtonVPN account, please be aware that port forwarding is not supported. See our ProtonVPN Free Tier guide here: https://yams.media/advanced/vpn/#protonvpn-free-tier for more details."
@@ -278,7 +419,7 @@ EOF
     fi
 
     # Handle special cases for VPN providers
-    if [ "$vpn_service" = "protonvpn" ] && [ "${enable_port_forwarding,,}" = "y" ] && [ "$is_protonvpn_free_tier" != "y" ] && [[ ! "$vpn_user" =~ \+pmp$ ]]; then
+    if [ "$vpn_service" = "protonvpn" ] && [ "$(lower "${enable_port_forwarding}")" = "y" ] && [ "$is_protonvpn_free_tier" != "y" ] && [[ ! "$vpn_user" =~ \+pmp$ ]]; then
         vpn_user="${vpn_user}+pmp"
         log_info "Added +pmp suffix to username for ProtonVPN port forwarding"
     fi
@@ -321,26 +462,19 @@ EOF
 
 running_services_location() {
     local host_ip
-    host_ip=$(hostname -I | awk '{ print $1 }')
+    host_ip=$(get_host_ip)
 
-    local -A services=(
-        ["qBittorrent"]="8081"
-        ["SABnzbd"]="8080"
-        ["Radarr"]="7878"
-        ["Sonarr"]="8989"
-        ["Lidarr"]="8686"
-        ["Prowlarr"]="9696"
-        ["Bazarr"]="6767"
-        ["$media_service"]="$media_service_port"
-        ["Portainer"]="9000"
-    )
+    # Parallel lists instead of an associative array (bash 3.2 on macOS has none)
+    local names=("qBittorrent" "SABnzbd" "Radarr" "Sonarr" "Lidarr" "Prowlarr" "Bazarr" "$media_service" "Portainer")
+    local ports=("8081" "8080" "7878" "8989" "8686" "9696" "6767" "$media_service_port" "9000")
 
     echo -e "Service URLs:"
-    for service in "${!services[@]}"; do
-        if [ "$service" = "plex" ]; then
-            echo "$service: http://$host_ip:${services[$service]}/web"
+    local i
+    for i in "${!names[@]}"; do
+        if [ "${names[$i]}" = "plex" ]; then
+            echo "${names[$i]}: http://$host_ip:${ports[$i]}/web"
         else
-            echo "$service: http://$host_ip:${services[$service]}/"
+            echo "${names[$i]}: http://$host_ip:${ports[$i]}/"
         fi
     done
 }
@@ -370,7 +504,7 @@ get_installation_paths() {
     read -p "Are you sure your media directory is \"$media_directory\"? (y/N) [Default = n]: " media_directory_correct
     media_directory_correct=${media_directory_correct:-"n"}
 
-    if [ "${media_directory_correct,,}" != "y" ]; then
+    if [ "$(lower "${media_directory_correct}")" != "y" ]; then
         log_error "Media directory is not correct. Please fix it and run the script again ❌"
     fi
 
@@ -381,14 +515,13 @@ get_installation_paths() {
 }
 
 copy_configuration_files() {
-    local -A files=(
-        ["docker-compose.example.yaml"]="docker-compose.yaml"
-        [".env.example"]=".env"
-        ["docker-compose.custom.yaml"]="docker-compose.custom.yaml"
-    )
+    local sources=("docker-compose.example.yaml" ".env.example" "docker-compose.custom.yaml")
+    local targets=("docker-compose.yaml" ".env" "docker-compose.custom.yaml")
 
-    for src in "${!files[@]}"; do
-        local dest="$install_directory/${files[$src]}"
+    local i
+    for i in "${!sources[@]}"; do
+        local src="${sources[$i]}"
+        local dest="$install_directory/${targets[$i]}"
         echo
         log_info "Copying $src to $dest..."
 
@@ -407,7 +540,7 @@ update_configuration_files() {
 
     # Update .env file
     log_info "Updating environment configuration..."
-    sed -i -e "s|<your_PUID>|$puid|g" \
+    sed_inplace -e "s|<your_PUID>|$puid|g" \
            -e "s|<your_PGID>|$pgid|g" \
            -e "s|<media_directory>|$media_directory|g" \
            -e "s|<media_service>|$media_service|g" \
@@ -416,46 +549,46 @@ update_configuration_files() {
         log_error "Failed to update .env file"
 
     # Update VPN configuration in .env file
-if [ "${setup_vpn,,}" == "y" ]; then
-sed -i -e "s|^VPN_ENABLED=.*|VPN_ENABLED=y|" \
+if [ "$(lower "${setup_vpn}")" == "y" ]; then
+sed_inplace -e "s|^VPN_ENABLED=.*|VPN_ENABLED=y|" \
         -e "s|^VPN_SERVICE=.*|VPN_SERVICE=$vpn_service|" \
         -e "s|^VPN_USER=.*|VPN_USER=$vpn_user|" \
         -e "s|^VPN_PASSWORD=.*|VPN_PASSWORD=$vpn_password|" "$env_file" || \
         log_error "Failed to update VPN configuration in .env"
 else
-sed -i -e "s|^VPN_ENABLED=.*|VPN_ENABLED=n|" "$env_file" || \
+sed_inplace -e "s|^VPN_ENABLED=.*|VPN_ENABLED=n|" "$env_file" || \
         log_error "Failed to update VPN configuration in .env"
 fi
 
     # Update docker-compose.yaml
     log_info "Updating docker-compose configuration..."
-    sed -i "s|<media_service>|$media_service|g" "$filename" || \
+    sed_inplace "s|<media_service>|$media_service|g" "$filename" || \
         log_error "Failed to update docker-compose.yaml"
 
     # Configure Plex-specific settings
     if [ "$media_service" == "plex" ]; then
         log_info "Configuring Plex-specific settings..."
-        sed -i -e 's|#network_mode: host # plex|network_mode: host # plex|g' \
+        sed_inplace -e 's|#network_mode: host # plex|network_mode: host # plex|g' \
                -e 's|ports: # plex|#ports: # plex|g' \
                -e 's|- 8096:8096 # plex|#- 8096:8096 # plex|g' "$filename" || \
             log_error "Failed to configure Plex settings"
     fi
 
     # Configure VPN settings if enabled
-    if [ "${setup_vpn,,}" == "y" ]; then
+    if [ "$(lower "${setup_vpn}")" == "y" ]; then
         log_info "Configuring VPN settings..."
 
         local port_forward_settings="off"
-        if [ "${enable_port_forwarding,,}" = "y" ] && [ "${is_protonvpn_free_tier,,}" != "y" ]; then
+        if [ "$(lower "${enable_port_forwarding}")" = "y" ] && [ "$(lower "${is_protonvpn_free_tier}")" != "y" ]; then
             port_forward_settings="on"
         fi
 
-        sed -i -e "s|vpn_service|$vpn_service|g" \
+        sed_inplace -e "s|vpn_service|$vpn_service|g" \
                -e "s|vpn_user|$vpn_user|g" \
                -e "s|vpn_password|$vpn_password|g" \
                -e "/PORT_FORWARD_ONLY=/s/=on/=$port_forward_settings/" \
                -e "/VPN_PORT_FORWARDING=/s/=on/=$port_forward_settings/" \
-               -e "/VPN_PORT_FORWARDING=/ { s/^ *VPN_PORT_FORWARDING=.*/$( [ "${is_protonvpn_free_tier,,}" = "y" ] && echo "#" )VPN_PORT_FORWARDING=$port_forward_settings # ProtonVPN Free Tier does not support port forwarding/ }" \
+               -e "/VPN_PORT_FORWARDING=/ { s/^ *VPN_PORT_FORWARDING=.*/$( [ "$(lower "${is_protonvpn_free_tier}")" = "y" ] && echo "#" )VPN_PORT_FORWARDING=$port_forward_settings # ProtonVPN Free Tier does not support port forwarding/ }" \
                -e 's|#network_mode: "service:gluetun"|network_mode: "service:gluetun"|g' \
                -e 's|ports: # qbittorrent|#ports: # qbittorrent|g' \
                -e 's|ports: # sabnzbd|#ports: # sabnzbd|g' \
@@ -465,14 +598,18 @@ fi
                -e 's|#- 8081:8081/tcp # gluetun|- 8081:8081/tcp # gluetun|g' "$filename" || \
             log_error "Failed to configure VPN settings"
 
-        if [ "${is_protonvpn_free_tier,,}" = "y" ]; then
-            sed -i '/FIREWALL_OUTBOUND_SUBNETS=/a\      - FREE_ONLY=true' "$filename"
+        if [ "$(lower "${is_protonvpn_free_tier}")" = "y" ]; then
+            awk '{ print } /FIREWALL_OUTBOUND_SUBNETS=/ { print "      - FREE_ONLY=true" }' "$filename" > "$filename.tmp" && mv "$filename.tmp" "$filename"
         fi
+    fi
+
+    if [ "$IS_MACOS" = "1" ]; then
+        apply_macos_compose_tweaks "$filename" "$env_file"
     fi
 
     # Update YAMS CLI script
     log_info "Updating YAMS CLI configuration..."
-    sed -i -e "s|<filename>|$filename|g" \
+    sed_inplace -e "s|<filename>|$filename|g" \
            -e "s|<custom_file_filename>|$install_directory/docker-compose.custom.yaml|g" \
            -e "s|<install_directory>|$install_directory|g" "$yams_script" || \
         log_error "Failed to update YAMS CLI script"
@@ -481,6 +618,7 @@ fi
 install_cli() {
     echo
     log_info "Installing YAMS CLI..."
+    sudo mkdir -p /usr/local/bin
     if sudo cp yams /usr/local/bin/yams && sudo chmod +x /usr/local/bin/yams; then
         log_success "YAMS CLI installed successfully ✅"
     else
