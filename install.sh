@@ -176,6 +176,12 @@ check_dependencies() {
         fi
     fi
 
+    # macOS has its own Docker setup (OrbStack)
+    if [ "$IS_MACOS" = "1" ]; then
+        check_docker_macos
+        return 0
+    fi
+
     # Check Docker and Docker Compose
     if command -v docker &> /dev/null; then
         # Check if Docker is installed via snap
@@ -190,11 +196,6 @@ check_dependencies() {
         return 0
     fi
 
-    if [ "$IS_MACOS" = "1" ]; then
-        check_docker_macos
-        return 0
-    fi
-
     log_warning "⚠️  Docker/Docker Compose not found! ⚠️"
     read -p "Install Docker and Docker Compose? Only works on Debian/Ubuntu (y/N) [Default = n]: " install_docker
     install_docker=${install_docker:-"n"}
@@ -206,65 +207,54 @@ check_dependencies() {
     fi
 }
 
-# macOS: Docker runs inside a VM (Docker Desktop, OrbStack or Colima). Find one, help install it, make sure it runs.
+# macOS: Docker runs inside a VM. YAMS prefers OrbStack; Docker Desktop and Colima still work if you choose them.
 check_docker_macos() {
-    if ! command -v docker &>/dev/null; then
-        log_warning "⚠️  Docker not found! ⚠️"
-        log_info "On macOS, YAMS needs a Docker runtime. Pick one:"
-        log_info "  1) OrbStack (recommended: light and fast, free for personal use)"
-        log_info "  2) Colima (open source, command line only)"
-        log_info "  3) Docker Desktop"
-        log_info "  4) I'll install it myself"
-        read -p "Install which? [1]: " runtime_choice
-        runtime_choice=${runtime_choice:-1}
-        if [ "$runtime_choice" != "4" ]; then
+    local orbstack_app="/Applications/OrbStack.app"
+
+    if [ ! -d "$orbstack_app" ] && [ ! -d "$HOME/Applications/OrbStack.app" ]; then
+        log_warning "OrbStack isn't installed."
+        log_info "YAMS on macOS runs on OrbStack (light, fast, free for personal use): https://orbstack.dev"
+        read -p "Install OrbStack with Homebrew now? (Y/n) [Default = y]: " install_orbstack
+        install_orbstack=${install_orbstack:-"y"}
+        if [ "$(lower "$install_orbstack")" = "y" ]; then
             command -v brew &>/dev/null || log_error "Homebrew is required for this. Install it from https://brew.sh and run this script again"
+            brew install --cask orbstack || log_error "Failed to install OrbStack"
+            hash -r
+        else
+            command -v docker &>/dev/null || log_error "Install OrbStack (https://orbstack.dev) or another Docker runtime, then run this script again"
+            log_warning "Continuing with your current Docker runtime."
         fi
-        case "$runtime_choice" in
-            1) brew install --cask orbstack || log_error "Failed to install OrbStack"
-               open -a OrbStack || true
-               log_info "Finish OrbStack's first-run setup window, then come back here." ;;
-            2) brew install colima docker docker-compose || log_error "Failed to install Colima"
-               colima start --vm-type vz --mount-type virtiofs || colima start || log_error "Failed to start Colima" ;;
-            3) brew install --cask docker || log_error "Failed to install Docker Desktop"
-               open -a Docker || true
-               log_info "Finish Docker Desktop's first-run setup window, then come back here." ;;
-            *) log_error "Install OrbStack (https://orbstack.dev), Colima or Docker Desktop, then run this script again" ;;
-        esac
-        hash -r
     fi
 
-    # Homebrew's docker-compose is a standalone binary; register it as the `docker compose` plugin
-    if ! docker compose version &>/dev/null; then
-        local brew_compose=""
-        command -v brew &>/dev/null && brew_compose="$(brew --prefix)/opt/docker-compose/bin/docker-compose"
-        if [ -z "$brew_compose" ] || [ ! -x "$brew_compose" ]; then
-            command -v brew &>/dev/null || log_error "Docker Compose is missing. Install it, then run this script again"
-            brew install docker-compose || log_error "Failed to install docker-compose"
-            brew_compose="$(brew --prefix)/opt/docker-compose/bin/docker-compose"
+    # Start OrbStack and point the docker CLI at it (another runtime such as Colima may own the current context)
+    if [ -d "$orbstack_app" ] || [ -d "$HOME/Applications/OrbStack.app" ]; then
+        export PATH="$HOME/.orbstack/bin:$PATH"
+        if command -v orb &>/dev/null; then
+            orb start &>/dev/null || open -a OrbStack || true
+        else
+            open -a OrbStack || true
         fi
-        mkdir -p "$HOME/.docker/cli-plugins"
-        ln -sf "$brew_compose" "$HOME/.docker/cli-plugins/docker-compose"
-        docker compose version &>/dev/null || log_error "\"docker compose\" still doesn't work. See https://docs.docker.com/compose/install/"
+        log_info "Waiting for OrbStack (finish its first-run window if it shows one)..."
+        local waited=0
+        until docker context inspect orbstack &>/dev/null; do
+            sleep 3; waited=$((waited + 3))
+            [ $waited -ge 180 ] && log_error "OrbStack didn't finish starting. Open it, complete setup, and run this script again"
+        done
+        docker context use orbstack &>/dev/null || log_warning "Couldn't switch the docker context to OrbStack"
+        log_success "Using OrbStack ✅"
+    fi
+
+    command -v docker &>/dev/null || log_error "The docker command isn't available. Open OrbStack once, then run this script again"
+
+    if ! docker compose version &>/dev/null; then
+        log_error "\"docker compose\" isn't available. Open OrbStack once (it installs Docker Compose) and run this script again"
     fi
     log_success "docker compose exists ✅"
 
-    # The daemon must be running
     local waited=0
     until docker info &>/dev/null; do
-        if [ $waited -eq 0 ]; then
-            log_warning "Docker is installed but not running."
-            if command -v colima &>/dev/null && [ ! -d "/Applications/OrbStack.app" ] && [ ! -d "/Applications/Docker.app" ]; then
-                log_info "Starting Colima..."
-                colima start || true
-            else
-                log_info "Start OrbStack or Docker Desktop. Waiting up to 3 minutes..."
-                [ -d "/Applications/OrbStack.app" ] && open -a OrbStack || { [ -d "/Applications/Docker.app" ] && open -a Docker; } || true
-            fi
-        fi
-        sleep 5
-        waited=$((waited + 5))
-        [ $waited -ge 180 ] && log_error "Docker didn't start. Start your Docker app (or run \"colima start\") and run this script again"
+        sleep 3; waited=$((waited + 3))
+        [ $waited -ge 180 ] && log_error "Docker isn't responding. Make sure OrbStack is running and run this script again"
     done
     log_success "docker is running ✅"
 }
