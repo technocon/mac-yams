@@ -28,7 +28,12 @@ If you also have Colima, stop it so it isn't running a second VM: `colima stop` 
 
 ## Things to know
 
-- **No hardware transcoding.** Containers can't use the Mac's GPU (VideoToolbox), so Jellyfin, Emby and Plex transcode on the CPU. Direct play is fine. If you need heavy transcoding, run the media server natively on macOS and keep the rest in YAMS.
+- **Jellyfin can run natively for hardware transcoding.** Containers can't use the Mac's GPU, so Jellyfin in Docker transcodes on the CPU only. When you pick Jellyfin, the installer asks whether to use the native Jellyfin app (the default). If you say yes, it installs the app with Homebrew (`brew install --cask jellyfin`), leaves the Jellyfin container out, and prints the remaining steps:
+  - Add libraries using paths on your Mac, such as `~/Media/tvshows` and `~/Media/movies`. Don't use `/data/...`, which only exists inside the containers.
+  - Turn on hardware transcoding: Dashboard → Playback → Transcoding → Hardware acceleration: **Apple VideoToolbox**.
+  - Add Jellyfin to System Settings → General → Login Items.
+  - In Sonarr/Radarr → Settings → Connect → Emby / Jellyfin, use host `host.docker.internal` and port `8096`.
+  - The native app isn't managed by `yams start/stop/update-containers` or Watchtower. Update it with `brew upgrade --cask jellyfin`.
 - **Keep the Mac awake.** Turn on System Settings → Energy → "Prevent automatic sleeping when the display is off". Also turn on OrbStack → Settings → "Start at login".
 - **External drives:** OrbStack shares `/Volumes` by default, so a media folder on an external drive just works.
 - **The VPN (Gluetun) works**, because OrbStack's VM provides `/dev/net/tun`.

@@ -259,6 +259,34 @@ check_docker_macos() {
     log_success "docker is running ✅"
 }
 
+# macOS: install and start the native Jellyfin app
+install_native_jellyfin() {
+    if [ ! -d "/Applications/Jellyfin.app" ] && [ ! -d "$HOME/Applications/Jellyfin.app" ]; then
+        log_info "Installing the native Jellyfin app..."
+        command -v brew &>/dev/null || log_error "Homebrew is required to install Jellyfin. Install it from https://brew.sh, or get Jellyfin from https://jellyfin.org/downloads/macos"
+        brew install --cask jellyfin || log_error "Failed to install Jellyfin"
+    fi
+    open -a Jellyfin || log_warning "Couldn't start Jellyfin. Open it from Applications."
+    log_success "Native Jellyfin is installed ✅"
+}
+
+native_jellyfin_instructions() {
+    log_info "========================================================"
+    log_warning "Finish setting up native Jellyfin (http://localhost:8096):"
+    log_info "1. Add your libraries using the paths on your Mac (not /data/...):"
+    log_info "     TV shows: $media_directory/tvshows"
+    log_info "     Movies:   $media_directory/movies"
+    log_info "     Music:    $media_directory/music"
+    log_info "2. Turn on hardware transcoding: Dashboard > Playback > Transcoding >"
+    log_info "     Hardware acceleration: Apple VideoToolbox"
+    log_info "3. Start it at login: System Settings > General > Login Items > add Jellyfin"
+    log_info "4. In Sonarr/Radarr (Settings > Connect > Emby / Jellyfin), use host"
+    log_info "     host.docker.internal and port 8096"
+    log_info "Jellyfin isn't managed by the yams command or Watchtower. Update it with:"
+    log_info "     brew upgrade --cask jellyfin"
+    log_info "========================================================"
+}
+
 # macOS: adjust the compose file for Docker running in a VM
 apply_macos_compose_tweaks() {
     local filename="$1"
@@ -273,6 +301,14 @@ apply_macos_compose_tweaks() {
     awk '{ print } /- PUID=\$\{PUID\}/ { match($0, /^ */); printf "%s- TZ=${TZ}\n", substr($0, 1, RLENGTH) }' \
         "$filename" > "$filename.tmp" && mv "$filename.tmp" "$filename"
     printf '\n# Time zone for the containers (macOS)\nTZ=%s\n' "$tz" >> "$env_file"
+
+    # Native Jellyfin: drop the media server container (it's the first service in the compose file)
+    if [ "$native_media_service" = "y" ]; then
+        awk 'BEGIN { skip = 0 }
+             /^  # .* is used to serve your media to the client devices/ { skip = 1 }
+             skip && /^  # qBitorrent/ { skip = 0 }
+             !skip { print }' "$filename" > "$filename.tmp" && mv "$filename.tmp" "$filename"
+    fi
 
     # Host networking doesn't expose Plex to your network on macOS; publish its port instead
     if [ "$media_service" == "plex" ]; then
@@ -312,8 +348,19 @@ configure_media_service() {
     echo
     log_success "YAMS will install \"$media_service\" on port \"$media_service_port\""
 
+    # macOS: Jellyfin can run as the native app so it can use the Mac's hardware transcoder (VideoToolbox)
+    native_media_service="n"
+    if [ "$IS_MACOS" = "1" ] && [ "$media_service" == "jellyfin" ]; then
+        echo
+        log_info "On macOS, containers can't use the Mac's GPU, so Jellyfin in Docker can only transcode on the CPU."
+        log_info "The native Jellyfin app can use hardware transcoding (VideoToolbox)."
+        read -p "Use the native Jellyfin app instead of the container? (Y/n) [Default = y]: " native_media_service
+        native_media_service=$(lower "${native_media_service:-y}")
+        [ "$native_media_service" = "y" ] && log_success "YAMS will use the native Jellyfin app on port 8096"
+    fi
+
     # Export for use in other functions
-    export media_service media_service_port
+    export media_service media_service_port native_media_service
 }
 
 configure_vpn() {
@@ -668,6 +715,10 @@ if ! docker compose -f "$install_directory/docker-compose.yaml" up -d; then
     log_error "Failed to start YAMS services"
 fi
 
+if [ "${native_media_service:-n}" = "y" ]; then
+    install_native_jellyfin
+fi
+
 # Install CLI and set permissions
 echo
 log_info "We need your sudo password to install the YAMS CLI and configure permissions..."
@@ -708,6 +759,11 @@ running_services_location > ~/yams_services.txt
 
 log_info "========================================================"
 echo
+if [ "${native_media_service:-n}" = "y" ]; then
+    native_jellyfin_instructions
+    echo
+fi
+
 log_info "To configure YAMS, check the documentation at"
 log_info "https://yams.media/config"
 echo
